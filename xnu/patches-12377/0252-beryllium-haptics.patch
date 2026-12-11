@@ -1,0 +1,155 @@
+Poco F1: PMI8998 haptics test interface (kern.sweet_vibrate), boot-arg sweethaptic=1.
+
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -14,6 +14,10 @@
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#include <sys/sysctl.h>
++#include <libkern/OSAtomic.h>
++#include <IOKit/IOLib.h>
++#include <pexpert/pexpert.h>
+ #include <machine/machine_routines.h>
+ #include <IOKit/IOLocks.h>
+ #include "sweet_spmi.h"
+@@ -33,7 +37,7 @@
+ static bool sp_attempted, sp_ready;
+ static volatile uint32_t sp_init_lock;
+ /* Write channels mapped on demand (one 4 KiB page of the APID's 64 KiB window). */
+-#define SP_WCH_MAX 6
++#define SP_WCH_MAX 8
+ static struct { uint16_t apid; vm_offset_t va; } sp_wch[SP_WCH_MAX];
+ static unsigned sp_nwch;
+ /* A timed-out command may complete late: never reuse that lane this boot. */
+@@ -157,7 +161,7 @@
+ 		allowed = (sid == 2 && (peripheral == 0x10 || peripheral == 0x13 ||
+ 		    peripheral == 0x16 || peripheral == 0x40 || peripheral == 0x41 ||
+ 		    peripheral == 0x45)) ||
+-		    (sid == 3 && (peripheral == 0xd8 || peripheral == 0xd9)) ||
++		    (sid == 3 && (peripheral == 0xc0 || peripheral == 0xd8 || peripheral == 0xd9)) ||  /* 0xc0: haptics */
+ 		    (sid == 0 && (peripheral == 0x08 || peripheral == 0x60 || peripheral == 0x61));  /* 0x60/0x61: PM8998 RTC, alarm (sweet_rtc_*) */
+ 	} else {
+ 		allowed = sid == 0 && (peripheral == 0x10 || peripheral == 0x11 ||
+@@ -224,6 +228,8 @@
+ 	sp_charger_writes = true;
+ }
+ 
++static bool sp_haptic_writes;   /* set only with boot-arg sweethaptic=1 */
++
+ static bool
+ sp_write_allowed(unsigned sid, unsigned addr, unsigned len)
+ {
+@@ -254,6 +260,18 @@
+ 	if (sid != 3) {
+ 		return false;
+ 	}
++	if ((addr >> 8) == 0xc0u) {
++		if (!sp_haptic_writes || len != 1) {
++			return false;
++		}
++		switch (addr & 0xffu) {
++		case 0x46: case 0x48: case 0x4c: case 0x4d: case 0x4e: case 0x4f:
++		case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x5c: case 0x70:
++			return true;
++		default:
++			return false;
++		}
++	}
+ 	switch (addr) {
+ 	case 0xd947u:
+ 	case 0xd958u:
+@@ -482,4 +500,93 @@
+ 	    sr_read32(SR_ALARM_DATA, &back) == 0 && back == want;
+ 	printf("SWEET RTC: offset %u -> %u (raw %u, time %llu)%s\n", off, want, raw, unix_secs, ok ? "" : " FAILED");
+ }
++
++/*
++ * Poco F1 vibration motor: PMI8998 haptics, SID 3 peripheral 0xc0. Register
++ * sequence from HakiOS drivers/board/haptic.c (spmi_haptic_thread).
++ * Test interface: sysctl -w kern.sweet_vibrate=<ms>, root only, 1..100 ms.
++ * Drive voltage: VMAX in 116 mV steps, boot-arg sweethaptic_vmax (8..24),
++ * default 16 (about 1.86 V).
++ */
++#define SH_BASE 0xc000u
++
++static volatile UInt32 sh_busy;
++
++static int
++sh_put(unsigned reg, uint8_t val)
++{
++	return sweet_spmi_write(3, SH_BASE + reg, &val, 1);
++}
++
++static int
++sh_play(int ms)
++{
++	uint32_t on = 0, vmax = 16;
++	uint8_t type = 0, subtype = 0;
++
++	if (!PE_parse_boot_argn("sweethaptic", &on, sizeof(on)) || on != 1 || !sweet_board_beryllium()) {
++		return ENXIO;
++	}
++	if (PE_parse_boot_argn("sweethaptic_vmax", &vmax, sizeof(vmax)) && (vmax < 8 || vmax > 24)) {
++		vmax = 16;
++	}
++	if (sweet_spmi_init() != 0 ||
++	    sweet_spmi_read(3, SH_BASE + 0x04, &type) != 0 ||
++	    sweet_spmi_read(3, SH_BASE + 0x05, &subtype) != 0 ||
++	    type != 0x15 || subtype != 0x09) {
++		printf("SWEET HAPTIC: PMI8998 haptics not found (type %#x subtype %#x)\n", type, subtype);
++		return EIO;
++	}
++	sp_haptic_writes = true;
++
++	static const uint8_t cfg[][2] = {
++		{ 0x4c, 0x00 }, { 0x4f, 0x47 }, { 0x4e, 0x00 }, { 0x52, 0x01 }, { 0x53, 0x01 },
++		{ 0x4d, 0x00 }, { 0x54, 975 & 0xff }, { 0x55, 975 >> 8 }, { 0x48, 0x01 }, { 0x5c, 0xff },
++	};
++	if (sh_put(0x51, (uint8_t)(vmax << 1)) != 0) {
++		return EIO;
++	}
++	for (unsigned i = 0; i < sizeof(cfg) / sizeof(cfg[0]); i++) {
++		if (sh_put(cfg[i][0], cfg[i][1]) != 0) {
++			return EIO;
++		}
++	}
++	int err = 0;
++	if (sh_put(0x46, 0x80) != 0 || sh_put(0x70, 0x80) != 0) {
++		err = EIO;
++	} else {
++		IOSleep((unsigned)ms);
++	}
++	/* always stop, also after a partial start */
++	if (sh_put(0x70, 0x00) != 0) {
++		err = EIO;
++	}
++	if (sh_put(0x46, 0x00) != 0) {
++		err = EIO;
++	}
++	printf("SWEET HAPTIC: %d ms vmax %u %s\n", ms, vmax, err ? "FAILED" : "ok");
++	return err;
++}
++
++static int
++sh_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	int ms = 0;
++	int error = sysctl_handle_int(oidp, &ms, 0, req);
++	if (error != 0 || req->newptr == USER_ADDR_NULL) {
++		return error;
++	}
++	if (ms < 1 || ms > 100) {
++		return EINVAL;
++	}
++	if (!OSCompareAndSwap(0, 1, &sh_busy)) {
++		return EBUSY;
++	}
++	error = sh_play(ms);
++	sh_busy = 0;
++	return error;
++}
++SYSCTL_PROC(_kern, OID_AUTO, sweet_vibrate, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    0, 0, sh_sysctl, "I", "Poco F1 vibration test, milliseconds");
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
