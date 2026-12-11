@@ -1,0 +1,168 @@
+From: Bergamota
+Subject: [PATCH] sweet: add HID event services for proximity and ambient light (ALS)
+
+---
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -636,3 +636,133 @@ sweet_hid_key(int key, int down)
+ 		gSweetTouch->touch(finger, down != 0, x, y);
+ 	}
+ }
++
++class SweetHIDProximity : public IOHIDEventService {
++	OSDeclareDefaultStructors(SweetHIDProximity);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void proximity(IOHIDProximityDetectionMask mask, UInt32 level);
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Sensor; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Snsr_Biometric_HumanProximity; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 3; }
++private:
++	static void testFired(OSObject *owner, IOTimerEventSource *sender);
++	IOTimerEventSource *fTest;
++	UInt32 fTestSecs;
++	UInt32 fTestCount;
++};
++OSDefineMetaClassAndStructors(SweetHIDProximity, IOHIDEventService);
++
++class SweetHIDALS : public IOHIDEventService {
++	OSDeclareDefaultStructors(SweetHIDALS);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void als(UInt32 level, UInt32 ch0, UInt32 ch1, UInt32 ch2, UInt32 ch3);
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Sensor; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Snsr_Light_AmbientLight; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 4; }
++private:
++	static void testFired(OSObject *owner, IOTimerEventSource *sender);
++	IOTimerEventSource *fTest;
++	UInt32 fTestSecs;
++	UInt32 fTestCount;
++};
++OSDefineMetaClassAndStructors(SweetHIDALS, IOHIDEventService);
++
++static SweetHIDProximity *gSweetProx;
++static SweetHIDALS *gSweetALS;
++
++bool
++SweetHIDProximity::start(IOService *provider)
++{
++	if (!IOHIDEventService::start(provider)) {
++		return false;
++	}
++	if (PE_parse_boot_argn("sweetproxtest", &fTestSecs, sizeof(fTestSecs)) && fTestSecs) {
++		fTest = IOTimerEventSource::timerEventSource(this, &SweetHIDProximity::testFired);
++		if (fTest && _hidWorkLoop->addEventSource(fTest) == kIOReturnSuccess) {
++			fTest->setTimeoutMS(fTestSecs * 1000);
++		}
++	}
++	gSweetProx = this;
++	registerService();
++	IOLog("SWEET HID: proximity registered (test every %u s)\n", fTestSecs);
++	return true;
++}
++
++void
++SweetHIDProximity::proximity(IOHIDProximityDetectionMask mask, UInt32 level)
++{
++	IOHIDEvent *event = IOHIDEvent::proximityEvent(mach_absolute_time(), mask, level, 0);
++	if (event) {
++		event->setIntegerValue(kIOHIDEventFieldIsBuiltIn, 1);
++		IOLog("SWEET HID: prox mask=0x%x level=%u (%u clients)\n",
++		    (unsigned)mask, (unsigned)level, _clients ? _clients->getCount() : 0);
++		dispatchEvent(event);
++		event->release();
++	}
++}
++
++void
++SweetHIDProximity::testFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	SweetHIDProximity *self = (SweetHIDProximity *)owner;
++	bool near = (self->fTestCount & 1) == 0;
++	self->proximity(near ? 1 : 0, near ? 1 : 0);
++	if (++self->fTestCount < 60) {
++		sender->setTimeoutMS(self->fTestSecs * 1000);
++	}
++}
++
++bool
++SweetHIDALS::start(IOService *provider)
++{
++	if (!IOHIDEventService::start(provider)) {
++		return false;
++	}
++	if (PE_parse_boot_argn("sweetalstest", &fTestSecs, sizeof(fTestSecs)) && fTestSecs) {
++		fTest = IOTimerEventSource::timerEventSource(this, &SweetHIDALS::testFired);
++		if (fTest && _hidWorkLoop->addEventSource(fTest) == kIOReturnSuccess) {
++			fTest->setTimeoutMS(fTestSecs * 1000);
++		}
++	}
++	gSweetALS = this;
++	registerService();
++	IOLog("SWEET HID: als registered (test every %u s)\n", fTestSecs);
++	return true;
++}
++
++void
++SweetHIDALS::als(UInt32 level, UInt32 ch0, UInt32 ch1, UInt32 ch2, UInt32 ch3)
++{
++	IOHIDEvent *event = IOHIDEvent::ambientLightSensorEvent(
++	    mach_absolute_time(), level, ch0, ch1, ch2, ch3, 0);
++	if (event) {
++		event->setIntegerValue(kIOHIDEventFieldIsBuiltIn, 1);
++		IOLog("SWEET HID: als level=%u ch0=%u (%u clients)\n",
++		    (unsigned)level, (unsigned)ch0, _clients ? _clients->getCount() : 0);
++		dispatchEvent(event);
++		event->release();
++	}
++}
++
++void
++SweetHIDALS::testFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	SweetHIDALS *self = (SweetHIDALS *)owner;
++	bool bright = (self->fTestCount & 1) == 0;
++	UInt32 lux = bright ? 800 : 20;
++	self->als(lux, lux, lux, 0, 0);
++	if (++self->fTestCount < 60) {
++		sender->setTimeoutMS(self->fTestSecs * 1000);
++	}
++}
++
++extern "C" void
++sweet_hid_proximity(uint32_t mask, uint32_t level)
++{
++	if (gSweetProx) {
++		gSweetProx->proximity((IOHIDProximityDetectionMask)mask, (UInt32)level);
++	}
++}
++
++extern "C" void
++sweet_hid_als(uint32_t level, uint32_t ch0, uint32_t ch1, uint32_t ch2, uint32_t ch3)
++{
++	if (gSweetALS) {
++		gSweetALS->als((UInt32)level, (UInt32)ch0, (UInt32)ch1, (UInt32)ch2, (UInt32)ch3);
++	}
++}
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -82,6 +82,16 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetBattery;"
+     "   },"
++    "   {"
++    "     'IOClass'         = SweetHIDProximity;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetHIDProximity;"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetHIDALS;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetHIDALS;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
