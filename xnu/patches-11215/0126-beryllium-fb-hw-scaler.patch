@@ -448,7 +448,7 @@ index 556a084962f667e9c802a5cb77c96399e7e2333c..52138c59d48fb1cd03bee08949fd362c
  		}
  	}
  	fVsync = IOTimerEventSource::timerEventSource(this, &AppleCLCD::vsyncFired);
-@@ -377,31 +465,20 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -377,31 +465,27 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  		client->notify(SWEET_FB_NOTIFY_VSYNC, values, 6);
  	}
  	if (fb->fPowerOff) {
@@ -465,6 +465,13 @@ index 556a084962f667e9c802a5cb77c96399e7e2333c..52138c59d48fb1cd03bee08949fd362c
 +		 * write-combined framebuffer every step and painted in bands).
 +		 */
 +		bool done = false;
++		uint8_t zero = 0;
++		uint8_t sync_mask = 0x0f;
++		sweet_spmi_write(3, 0xd957, &zero, 1);
++		sweet_spmi_write(3, 0xd958, &zero, 1);
++		sweet_spmi_write(3, 0xd967, &zero, 1);
++		sweet_spmi_write(3, 0xd968, &zero, 1);
++		sweet_spmi_write(3, 0xd947, &sync_mask, 1);
  		IOLockUnlock(fb->fLock);
 -		if (toBoot) {
 -			/*
